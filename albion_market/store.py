@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS ofertas_ciudad (
 );
 CREATE INDEX IF NOT EXISTS ix_mn_item ON ordenes_mn(item_id);
 CREATE INDEX IF NOT EXISTS ix_of_item ON ofertas_ciudad(item_id);
+-- Cada nombre buscado en el barrido y cuántas órdenes de compra se recomendaron
+CREATE TABLE IF NOT EXISTS busquedas (
+    fecha REAL, bloque TEXT, nombre TEXT, oportunidades INTEGER
+);
 """
 
 
@@ -60,6 +64,10 @@ class Store:
             sql += " WHERE visto >= ?"
             args = (time.time() - max_edad_seg,)
         return self.db.execute(sql, args).fetchall()
+
+    def registrar_busqueda(self, bloque, nombre, oportunidades):
+        self.db.execute("INSERT INTO busquedas VALUES (?,?,?,?)", (time.time(), bloque, nombre, oportunidades))
+        self.db.commit()
 
     def contar(self):
         mn = self.db.execute("SELECT COUNT(*) FROM ordenes_mn").fetchone()[0]

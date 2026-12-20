@@ -1,8 +1,4 @@
-"""Motor de cálculo: cruza objetivos del Mercado Negro con ofertas de la ciudad.
-
-Regla de calidad: la oferta de la ciudad sirve si tiene el MISMO ítem (tier.encantamiento)
-y calidad IGUAL O SUPERIOR a la que pide la orden del Mercado Negro.
-"""
+"""Configuración y datos base: qué pide el Mercado Negro y qué se ve en la ciudad."""
 import time
 from dataclasses import dataclass, field
 
@@ -10,9 +6,16 @@ from dataclasses import dataclass, field
 @dataclass
 class Config:
     impuesto_venta: float = 0.08      # sin premium; vender a una orden del MN paga solo este impuesto
+    tarifa_orden: float = 0.025       # tarifa de publicar una orden de compra
     ganancia_min: int = 50_000        # silver netos mínimos por unidad
-    porcentaje_min: float = 10.0      # % mínimo de ganancia
+    margen_min: float = 40.0          # % mínimo de ganancia de la orden
     precio_mn_min: int = 200_000      # ignorar órdenes del MN que pagan menos que esto
+    ventas_min_dia: float = 1.0       # ventas por día (promedio de 7 días) para que la orden se llene en un día
+    ventas_min_promedio_24h: int = 3  # con menos ventas en 24 h se usa el promedio de 7 días
+    sobrepuja: float = 0.10           # cuánto por encima de la orden de compra más alta
+    descuento_sin_competencia: float = 0.15  # sin otras órdenes: tanto % por debajo del promedio de venta
+    ahorro_min_oferta: float = 0.03   # la orden tiene que salir al menos tanto % más barata que la oferta
+    unidades_orden_max: int = 20      # órdenes chicas: reponer cada día en vez de poner 500 de golpe
     tecla_saltar_bloque: str = "F8"   # tecla global (desde el juego) para saltar el bloque actual
 
     @classmethod
@@ -31,20 +34,6 @@ class Objetivo:
 
     def neto(self, cfg):
         return int(self.precio * (1 - cfg.impuesto_venta))
-
-
-@dataclass
-class Oportunidad:
-    objetivo: Objetivo
-    item_id: str
-    calidad: int          # calidad de la oferta que se compra
-    precio_compra: int
-    disponibles: int
-    ganancia: int
-    porcentaje: float
-    unidades: int         # cuántas conviene comprar (orden MN, oferta y silver)
-    visto: float = 0.0    # cuándo se vio la oferta en la ciudad (time.time())
-    id_oferta: int = 0
 
 
 @dataclass
@@ -73,17 +62,14 @@ class Motor:
         self.objetivos = {}     # id -> Objetivo
         self.ofertas = {}       # item_id -> {id_oferta: (calidad, precio, cantidad, visto)}
         self.silver = None
-        self.reservados = set()        # órdenes del MN que ya vas a llenar con algo comprado
-        self.excluir_ofertas = set()   # ofertas compradas o descartadas
 
-    # --- carga de datos -------------------------------------------------
     def cargar_objetivos(self, ordenes):
         for o in ordenes:
             if o.precio >= self.cfg.precio_mn_min:
                 self.objetivos[o.id] = Objetivo(o.id, o.item_id, o.calidad, o.precio, o.cantidad)
 
     def cargar_ofertas(self, ordenes, reemplazar=()):
-        """Guarda una página de ofertas.
+        """Guarda una página de ofertas de venta.
 
         `reemplazar`: ítems cuya lista de ofertas llegó COMPLETA en esta página; lo que se había
         visto antes de ellos se borra (si una oferta ya no aparece, alguien la compró).
@@ -94,7 +80,6 @@ class Motor:
         for o in ordenes:
             self.ofertas.setdefault(o.item_id, {})[o.id] = (o.calidad, o.precio, o.cantidad, ahora)
 
-    # --- grupos de búsqueda ---------------------------------------------
     def grupos(self):
         """Objetivos agrupados por (nombre, tier, encantamiento).
 
@@ -114,53 +99,3 @@ class Motor:
 
     def indices(self, grupo):
         return {self.cat.get(i)["indice"] for i in grupo.item_ids if self.cat.get(i)}
-
-    # --- cálculo ----------------------------------------------------------
-    def oportunidades(self):
-        """Asigna ofertas de la ciudad a órdenes del MN sin usar una oferta dos veces.
-
-        Se arman todos los pares (orden MN, oferta) rentables y se reparten de mayor a menor %:
-        cada oferta se consume según su cantidad y cada orden según las unidades que pide.
-        """
-        pares = []
-        for obj in self.objetivos.values():
-            if obj.id in self.reservados:
-                continue
-            neto = obj.neto(self.cfg)
-            for id_oferta, (calidad, precio, cantidad, visto) in self.ofertas.get(obj.item_id, {}).items():
-                if calidad < obj.calidad or not precio or id_oferta in self.excluir_ofertas:
-                    continue
-                if self.silver is not None and precio > self.silver:
-                    continue
-                ganancia = neto - precio
-                porcentaje = 100 * ganancia / precio
-                if ganancia >= self.cfg.ganancia_min and porcentaje >= self.cfg.porcentaje_min:
-                    pares.append((porcentaje, ganancia, obj, id_oferta, calidad, precio, cantidad, visto))
-        pares.sort(key=lambda p: (p[0], p[1]), reverse=True)
-
-        quedan_oferta, quedan_orden, ops = {}, {}, []
-        for porcentaje, ganancia, obj, id_oferta, calidad, precio, cantidad, visto in pares:
-            unidades = min(quedan_oferta.get(id_oferta, cantidad), quedan_orden.get(obj.id, obj.cantidad))
-            if self.silver is not None:
-                unidades = min(unidades, self.silver // precio)  # no sugerir más de lo que alcanza
-            if unidades <= 0:
-                continue
-            quedan_oferta[id_oferta] = quedan_oferta.get(id_oferta, cantidad) - unidades
-            quedan_orden[obj.id] = quedan_orden.get(obj.id, obj.cantidad) - unidades
-            ops.append(Oportunidad(obj, obj.item_id, calidad, precio, cantidad,
-                                   ganancia, porcentaje, unidades, visto, id_oferta))
-        return ops
-
-    def hay_que_seguir(self, grupo, pagina_ordenes):
-        """Regla de corte: ¿vale la pena pasar a la página siguiente de esta búsqueda?
-
-        Las ofertas vienen de menor a mayor precio. Si la página no está llena, no hay más.
-        Si el precio más alto de la página ya supera lo máximo que se puede pagar
-        (ingreso neto del objetivo más caro, o el silver), las siguientes tampoco sirven.
-        """
-        if len(pagina_ordenes) < 50:
-            return False
-        tope = max(o.neto(self.cfg) for o in grupo.objetivos) - self.cfg.ganancia_min
-        if self.silver is not None:
-            tope = min(tope, self.silver)
-        return max(o.precio for o in pagina_ordenes) < tope

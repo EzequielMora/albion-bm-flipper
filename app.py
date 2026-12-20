@@ -1,14 +1,14 @@
 """Albion Market — versión de consola (la gráfica es gui.py).
 
 ETAPA 1 (en Caerleon): abrí el Mercado Negro (pestaña Vender) y pasá páginas.
-ETAPA 2 (en la ciudad): Ctrl+V + Enter en el buscador del mercado; el siguiente nombre se copia solo.
+ETAPA 2 (en la ciudad): Ctrl+V + Enter en el buscador y clic en la imagen del ítem.
+         La app lee el historial, dice qué orden de compra poner y copia el siguiente nombre.
 
 Uso (terminal COMO ADMINISTRADOR):  py app.py
 La app solo escucha el tráfico y escribe en el portapapeles. Nunca toca el juego.
 """
 import ctypes
 import os
-import queue
 import sys
 import threading
 import time
@@ -46,16 +46,12 @@ class Consola:
         self.sesion = Sesion(self.cat, cargar_config(), Store(), self.evento)
         self.lock = threading.Lock()   # la sesión se usa desde el hilo de red y desde el teclado
 
-    def linea(self, op):
-        o = op.objetivo
-        return (f"{self.cat.etiqueta(op.item_id)} | comprá {CALIDADES[op.calidad]} a {m(op.precio_compra)}"
-                f" → MN paga {m(o.precio)} ({CALIDADES[o.calidad]}+) | +{m(op.ganancia)} "
-                f"(+{op.porcentaje:.1f}%) | x{op.unidades}")
+    def linea(self, r):
+        return (f"{self.cat.etiqueta(r.item_id)} · {CALIDADES[r.calidad]}: orden a {m(r.precio)} × {r.unidades} "
+                f"→ MN paga {m(r.mn_precio)} (+{m(r.ganancia)} c/u, +{r.porcentaje:.0f}%) · {r.motivo}")
 
     def evento(self, tipo, **d):
-        if tipo == "silver":
-            print(f"   💰 Silver: {m(d['cantidad'])}")
-        elif tipo == "mn":
+        if tipo == "mn":
             print(f"   [MN] +{d['nuevas']} órdenes ({m(d['minimo'])} – {m(d['maximo'])}) → "
                   f"{d['total']} guardadas")
         elif tipo == "nombre":
@@ -65,34 +61,41 @@ class Consola:
                 print("\n" + "=" * 60)
                 print(f"   🔧 PONÉ LOS FILTROS →  TIER: {g.tier}   ENCANTAMIENTO: {g.encantamiento}")
                 print("=" * 60)
-            print(f"📋 ({d['indice'] + 1}/{d['total']}) {g.nombre} {g.bloque}  "
-                  f"[{len(g.objetivos)} órdenes, hasta {m(g.mejor_precio)}]  · quedan {d['faltan_bloque']} en {g.bloque}")
+            print(f"📋 ({d['indice'] + 1}/{d['total']}) {g.nombre} {g.bloque}  · quedan {d['faltan_bloque']} "
+                  f"en {g.bloque}")
         elif tipo == "filtro_mal":
             sonido.error()
             print(f"   ⚠️  El filtro de {d['campo']} está en {d['puesto']}: ponelo en {d['esperado']} "
                   f"y repetí Ctrl+V, Enter.")
-        elif tipo == "oportunidad":
-            sonido.oportunidad()
-            print("   🔔 " + self.linea(d["op"]))
+        elif tipo == "buscado":
+            print("   👉 Ahora hacé clic en la imagen del ítem.")
+        elif tipo == "analisis":
+            for r in d["recs"]:
+                if r.accion == "orden":
+                    sonido.oportunidad()
+                    print("   📝 " + self.linea(r))
+                else:
+                    print(f"   ⏭ {self.cat.etiqueta(r.item_id)} · {CALIDADES[r.calidad]}: {r.motivo}")
         elif tipo == "recopiado":
             print(f"   ↺ Esa búsqueda no era la de la lista: volví a copiar «{d['grupo'].nombre}»")
         elif tipo == "salto":
-            print(f"⏭️  Bloque {d['bloque']} saltado ({d['saltados']} nombres sin buscar).")
+            print(f"⏭️  Bloque {d['bloque']} saltado ({d['saltados']} ítems sin revisar).")
         elif tipo == "fin":
-            print("\n✅ Terminaste la lista. Escribí 'l' para ver las oportunidades o 'q' para salir.")
+            print("\n✅ Terminaste la lista. Escribí 'l' para ver las órdenes o 'q' para salir.")
 
     def on_dato(self, pid, dato):
         with self.lock:
             self.sesion.procesar(pid, dato)
+            self.sesion.tick()
 
     def elegir_bloques(self):
         bloques = self.sesion.bloques()
-        print("\nNombres a buscar por tier.encantamiento:")
+        print("\nÍtems a revisar por tier.encantamiento:")
         for bloque, n, mejor in bloques:
-            print(f"   {bloque}: {n:>3} nombres (órdenes hasta {m(mejor)})")
+            print(f"   {bloque}: {n:>3} ítems (MN paga hasta {m(mejor)})")
         validos = {b for b, _, _ in bloques}
         while True:
-            elegidos = input("¿Qué bloques vas a barrer? (ej: 6.1 6.2 7.3 · Enter = todos): ").replace(",", " ").split()
+            elegidos = input("¿Qué bloques vas a revisar? (ej: 6.1 6.2 7.3 · Enter = todos): ").replace(",", " ").split()
             invalidos = [b for b in elegidos if b not in validos]
             if not invalidos:
                 return set(elegidos) or None
@@ -100,20 +103,16 @@ class Consola:
 
     def lista(self):
         with self.lock:
-            ops = self.sesion.oportunidades()
-            print(f"\n=== OPORTUNIDADES ({len(ops)}) — mayor % primero ===")
-            for i, op in enumerate(ops, 1):
-                print(f"{i:>3}. {self.linea(op)}")
-            if ops:
-                r = self.sesion.resumen(ops)
-                print(f"\nTOTAL: invertís {m(r['inversion'])} → ganás {m(r['ganancia'])} "
-                      f"(+{r['porcentaje']:.1f}%) en {r['items']} ítems")
-                silver = self.sesion.motor.silver
-                if silver is not None and r["inversion"] > silver:
-                    print(f"⚠️  Tu silver ({m(silver)}) no alcanza para todo: empezá por las de arriba (mayor %).")
-            if self.sesion.revisar_luego:
-                print(f"\nPodrían tener más en la página 2 ({len(self.sesion.revisar_luego)}): "
-                      f"{', '.join(self.sesion.revisar_luego)}")
+            recs = self.sesion.ordenes_recomendadas()
+            print(f"\n=== ÓRDENES PARA PONER ({len(recs)}) — mayor % primero ===")
+            for i, r in enumerate(recs, 1):
+                print(f"{i:>3}. {self.linea(r)}")
+            if recs:
+                tarifa = self.sesion.cfg.tarifa_orden
+                invertir = sum(int(r.precio * (1 + tarifa)) * r.unidades for r in recs)
+                ganancia = sum(r.ganancia * r.unidades for r in recs)
+                print(f"\nSi se llenan todas: dejás {m(invertir)} en órdenes → ganás {m(ganancia)} "
+                      f"(+{100 * ganancia / invertir:.0f}%)")
             print()
 
 
@@ -129,8 +128,8 @@ def main():
     print("Cargando catálogo...")
     app = Consola()
     c = app.sesion.cfg
-    print(f"Config: impuesto {c.impuesto_venta:.0%} · ganancia mín {m(c.ganancia_min)} · "
-          f"{c.porcentaje_min}% mín · órdenes MN desde {m(c.precio_mn_min)}  (editable en config.json)")
+    print(f"Config: impuesto {c.impuesto_venta:.0%} · margen mínimo {c.margen_min:.0f}% · "
+          f"ganancia mín {m(c.ganancia_min)} · órdenes MN desde {m(c.precio_mn_min)}  (editable en config.json)")
 
     sniffer = Sniffer(app.on_dato)
     threading.Thread(target=sniffer.correr, daemon=True).start()
@@ -156,8 +155,8 @@ def main():
     bloques = app.elegir_bloques()
 
     print("\n=== ETAPA 2: CIUDAD ===")
-    print("En el buscador del mercado: Ctrl+V, Enter. Repetí.")
-    print("Comandos aquí: [Enter] saltar al siguiente bloque · s = saltar nombre · "
+    print("Por cada ítem: Ctrl+V, Enter en el buscador y clic en la imagen del ítem.")
+    print("Comandos aquí: [Enter] saltar al siguiente bloque · s = saltar ítem · "
           "r = recopiar · l = lista · q = salir\n")
     with app.lock:
         app.sesion.iniciar_barrido(bloques)

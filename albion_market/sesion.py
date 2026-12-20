@@ -1,16 +1,16 @@
-"""Lógica de una sesión de flipping Ciudad → Mercado Negro (sin interfaz).
+"""Lógica de una sesión (sin interfaz): escaneo del MN → barrido de la ciudad → órdenes de compra.
 
 La usan la app gráfica (gui.py) y la de consola (app.py). Avisa lo que pasa llamando a
 on_evento(tipo, **datos):
 
   "silver"       cantidad
   "mn"           nuevas, total, minimo, maximo        (página del Mercado Negro capturada)
-  "nombre"       grupo, indice, total, faltan_bloque, hechos_bloque, total_bloque, cambio_bloque
+  "nombre"       grupo, indice, total, faltan_bloque, hechos_bloque, total_bloque, cambio_bloque, copiado
   "filtro_mal"   campo, puesto, esperado
-  "oportunidad"  op
-  "ciudad"                                             (llegó una página de la ciudad)
-  "salto"        bloque, saltados
+  "buscado"      grupo                                 (llegaron las ofertas: falta el clic en la imagen)
+  "analisis"     grupo, recs                           (llegó el historial: qué hacer con cada calidad)
   "recopiado"    grupo, ok          (llegó una búsqueda que no era la de la lista: se volvió a copiar)
+  "salto"        bloque, saltados
   "fin"
 
 No es thread-safe: llamar todo desde un mismo hilo.
@@ -23,7 +23,10 @@ from datetime import datetime
 
 from . import clipboard, rutas
 from .engine import Config, Motor, Objetivo
-from .market import OP_OFERTAS, OP_PEDIDOS_MN, Pagina, Silver
+from .market import OP_OFERTAS, OP_PEDIDOS_MN, Historial, Pagina, Silver, ValorEstimado
+from .ordenes import Analista
+
+ESPERA_DETALLE = 0.7   # s después del historial, para que lleguen también las órdenes y el valor estimado
 
 
 def cargar_config():
@@ -54,11 +57,12 @@ class Sesion:
         self.store = store
         self.emitir = on_evento
         self.motor = Motor(catalogo, cfg)
+        self.analista = Analista(catalogo, cfg)
+        self.recomendaciones = {}       # (item_id, calidad) -> Recomendacion (la última)
+        self._detalle_en = None         # cuándo llegó el historial del ítem actual
         self.etapa = 1
         self.grupos = []
         self.actual = 0                 # índice del grupo cuyo nombre está en el portapapeles
-        self.revisar_luego = []
-        self.avisadas = set()
         self.escaneo = {}               # órdenes del MN capturadas en ESTA sesión (id -> dict)
         self.escaneo_path = os.path.join(rutas.ESCANEOS, f"mn_{datetime.now():%Y%m%d_%H%M%S}.json")
 
@@ -67,10 +71,27 @@ class Sesion:
         if isinstance(dato, Silver):
             self.motor.silver = dato.cantidad
             self.emitir("silver", cantidad=dato.cantidad)
-        elif isinstance(dato, Pagina) and dato.operacion == OP_PEDIDOS_MN and self.etapa == 1:
-            self._pagina_mn(dato)
+        elif isinstance(dato, Historial):
+            self.analista.cargar_historial(dato)
+            if self._es_del_actual([dato.indice]):
+                self._detalle_en = time.time()
+        elif isinstance(dato, ValorEstimado):
+            self.analista.cargar_estimado(dato)
+        elif isinstance(dato, Pagina) and dato.operacion == OP_PEDIDOS_MN:
+            if any(not o.es_mercado_negro for o in dato.ordenes) or not dato.ordenes:
+                self.analista.cargar_ordenes(dato)
+            if self.etapa == 1:
+                self._pagina_mn(dato)
         elif isinstance(dato, Pagina) and dato.operacion == OP_OFERTAS and self.etapa == 2:
             self._pagina_ciudad(dato)
+
+    def tick(self):
+        """Llamar seguido: cierra el ítem actual un rato después de que llegó su historial."""
+        if self._detalle_en and time.time() - self._detalle_en > ESPERA_DETALLE:
+            if self.etapa == 2 and self.actual < len(self.grupos):
+                self._cerrar_item()
+            else:
+                self._detalle_en = None
 
     def _pagina_mn(self, pag):
         mn = [o for o in pag.ordenes if o.es_mercado_negro]
@@ -104,16 +125,12 @@ class Sesion:
     def _pagina_ciudad(self, pag):
         self.store.guardar_ofertas(pag.ordenes)
         self.motor.cargar_ofertas(pag.ordenes, reemplazar=self._items_completos(pag))
-        self._avisar_nuevas()
-        self.emitir("ciudad")
-
         if self.actual >= len(self.grupos):
             return
         grupo = self.grupos[self.actual]
         pedidos = set(pag.filtros.get("indices") or [])
         if not pedidos & self.motor.indices(grupo):
-            # Resultado de otra búsqueda (una repetida, o un nombre copiado a mano para comprar):
-            # se aprovecha pero no avanza, y se vuelve a poner en el portapapeles el nombre que toca.
+            # Resultado de otra búsqueda: se vuelve a poner en el portapapeles el nombre que toca.
             ok = clipboard.copiar(grupo.nombre)
             self.emitir("recopiado", grupo=grupo, ok=ok)
             return
@@ -122,17 +139,26 @@ class Sesion:
             if puesto not in (None, "") and str(puesto) != str(esperado):
                 self.emitir("filtro_mal", campo=campo, puesto=puesto, esperado=esperado)
                 return
-        if self.motor.hay_que_seguir(grupo, pag.ordenes):
-            self.revisar_luego.append(f"{grupo.nombre} {grupo.bloque}")
+        self.emitir("buscado", grupo=grupo)
+
+    def _es_del_actual(self, indices):
+        if self.etapa != 2 or self.actual >= len(self.grupos):
+            return False
+        return bool(set(indices) & self.motor.indices(self.grupos[self.actual]))
+
+    def _cerrar_item(self):
+        """Llegó el detalle del ítem actual: se decide qué hacer y se copia el siguiente."""
+        self._detalle_en = None
+        grupo = self.grupos[self.actual]
+        recs = []
+        for item_id in sorted(grupo.item_ids):
+            recs += self.analista.analizar(item_id, self.motor)
+        for r in recs:
+            self.recomendaciones[(r.item_id, r.calidad)] = r
+        self.store.registrar_busqueda(grupo.bloque, grupo.nombre, sum(1 for r in recs if r.accion == "orden"))
+        self.emitir("analisis", grupo=grupo, recs=recs)
         self.actual += 1
         self._copiar_actual()
-
-    def _avisar_nuevas(self):
-        for op in self.motor.oportunidades():
-            clave = (op.objetivo.id, op.precio_compra)
-            if clave not in self.avisadas:
-                self.avisadas.add(clave)
-                self.emitir("oportunidad", op=op)
 
     def _copiar_actual(self):
         if self.actual >= len(self.grupos):
@@ -187,11 +213,13 @@ class Sesion:
         self._copiar_actual()
 
     def saltar_nombre(self):
+        self._detalle_en = None
         if self.actual < len(self.grupos):
             self.actual += 1
             self._copiar_actual()
 
     def saltar_bloque(self):
+        self._detalle_en = None
         if self.actual >= len(self.grupos):
             return
         bloque = self.grupos[self.actual].bloque
@@ -205,13 +233,11 @@ class Sesion:
     def recopiar(self):
         self._copiar_actual()
 
-    def oportunidades(self):
-        return self.motor.oportunidades()
+    # --- órdenes recomendadas ---------------------------------------------
+    def ordenes_recomendadas(self):
+        """Las órdenes de compra a poner, de mayor a menor %."""
+        return sorted((r for r in self.recomendaciones.values() if r.accion == "orden"),
+                      key=lambda r: (r.porcentaje, r.ganancia), reverse=True)
 
-    def resumen(self, ops=None):
-        ops = self.oportunidades() if ops is None else ops
-        inversion = sum(op.precio_compra * op.unidades for op in ops)
-        ganancia = sum(op.ganancia * op.unidades for op in ops)
-        return {"inversion": inversion, "ganancia": ganancia,
-                "porcentaje": 100 * ganancia / inversion if inversion else 0.0,
-                "items": sum(op.unidades for op in ops)}
+    def quitar_orden(self, item_id, calidad):
+        self.recomendaciones.pop((item_id, calidad), None)
